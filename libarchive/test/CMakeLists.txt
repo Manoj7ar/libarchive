@@ -293,6 +293,7 @@ IF(ENABLE_TEST)
     test_read_format_zip_streamable_skip.c
     test_read_format_zip_streamable_size_mismatch.c
     test_read_format_zip_streamable_symlink.c
+    test_read_format_zip_stored_integrity.c
     test_read_format_zip_symlink_unsupported_compression.c
     test_read_format_zip_traditional_encryption_data.c
     test_read_format_zip_uncompressed_size_off_by_4gib.c

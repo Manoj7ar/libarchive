@@ -195,6 +195,7 @@ struct zip {
 	/* Flags to mark progress of decompression. */
 	char			decompress_init;
 	char			end_of_entry;
+	char			auth_code_checked;
 
 	unsigned char 		*uncompressed_buffer;
 	size_t 			uncompressed_buffer_size;
@@ -1263,6 +1264,7 @@ zip_read_local_file_header(struct archive_read *a, struct archive_entry *entry,
 
 	zip->decompress_init = 0;
 	zip->end_of_entry = 0;
+	zip->auth_code_checked = 0;
 	zip->entry_uncompressed_bytes_read = 0;
 	zip->entry_compressed_bytes_read = 0;
 	zip->computed_crc32 = zip->crc32func(0, NULL, 0);
@@ -1638,10 +1640,11 @@ zip_read_local_file_header(struct archive_read *a, struct archive_entry *entry,
 	}
 	zip->entry_bytes_remaining = zip_entry->compressed_size;
 
-	/* If there's no body, force read_data() to return EOF immediately. */
-	if (0 == (zip_entry->zip_flags & ZIP_LENGTH_AT_END)
-	    && zip->entry_bytes_remaining < 1)
-		zip->end_of_entry = 1;
+	/*
+	 * Empty entries still have to pass through read_data() so the
+	 * CRC and, for WinZip AES, the authentication code are checked.
+	 * Marking them finished here skipped those checks entirely.
+	 */
 
 	/* Set up a more descriptive format name. */
         archive_string_empty(&zip->format_name);
@@ -2072,10 +2075,11 @@ zip_read_data_none(struct archive_read *a, const void **_buff,
 	} else {
 		if (zip->entry_bytes_remaining == 0) {
 			zip->end_of_entry = 1;
-			if (zip->hctx_valid) {
+			if (zip->hctx_valid && !zip->auth_code_checked) {
 				r = check_authentication_code(a, NULL);
 				if (r != ARCHIVE_OK)
 					return (r);
+				zip->auth_code_checked = 1;
 			}
 			return (ARCHIVE_OK);
 		}
@@ -2116,6 +2120,35 @@ zip_read_data_none(struct archive_read *a, const void **_buff,
 	zip->unconsumed += bytes_avail;
 	*size = bytes_avail;
 	*_buff = buff;
+	/*
+	 * The last stored chunk used to return success and leave the CRC
+	 * and authentication checks for a later read. Callers that stop
+	 * after archive_entry_size() bytes never made that later read.
+	 * Check the authentication code as soon as the payload is done.
+	 * The CRC is checked by the caller once this chunk is included.
+	 */
+	if (zip->entry_bytes_remaining == 0 && zip->hctx_valid
+	    && !zip->auth_code_checked) {
+		/*
+		 * The authentication code sits immediately after the
+		 * payload. Consume the bytes just returned before
+		 * looking ahead for that code; the next read_data()
+		 * call has not run yet.
+		 */
+		if (zip->unconsumed > 0) {
+			if (__archive_read_consume(a, zip->unconsumed) < 0) {
+				archive_set_error(&a->archive,
+				    ARCHIVE_ERRNO_FILE_FORMAT,
+				    "Truncated ZIP file data");
+				return (ARCHIVE_FATAL);
+			}
+			zip->unconsumed = 0;
+		}
+		r = check_authentication_code(a, NULL);
+		if (r != ARCHIVE_OK)
+			return (r);
+		zip->auth_code_checked = 1;
+	}
 	return (ARCHIVE_OK);
 }
 
@@ -3687,8 +3720,16 @@ archive_read_format_zip_read_data(struct archive_read *a,
 						     (unsigned)*size);
 	}
 	/* If we hit the end, swallow any end-of-data marker and
-	 * verify the final check values. */
-	if (zip->end_of_entry) {
+	 * verify the final check values.  Known-size stored entries
+	 * reach the declared length on the last data chunk, before
+	 * end_of_entry is set on the following call. */
+	if (zip->end_of_entry
+	    || (zip->entry->compression == 0
+		&& (zip->entry->zip_flags & ZIP_LENGTH_AT_END) == 0
+		&& zip->entry_bytes_remaining == 0
+		&& zip_entry_size_is_set(zip->entry)
+		&& zip->entry_uncompressed_bytes_read
+		    == zip->entry->uncompressed_size)) {
 		int64_t local_uncompressed_size = -1;
 
 		/* The descriptor may replace a size already exposed to callers. */
